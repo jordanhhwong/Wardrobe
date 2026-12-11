@@ -1,0 +1,2090 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Wardrobe</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,600;1,400&family=Jost:wght@300;400;500&display=swap" rel="stylesheet" />
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone@7.23.3/babel.min.js"></script>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; }
+    body { font-family: 'Jost', sans-serif; background: #F7F3EE; }
+    input, select, textarea, button { font-family: 'Jost', sans-serif; }
+    ::-webkit-scrollbar { width: 4px; height: 4px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: #ccc; border-radius: 2px; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script type="text/babel" data-presets="react">
+    const { useState, useEffect, useRef } = React;
+
+// ─── Constants ────────────────────────────────────────────────────────────────
+
+const CATEGORIES = [
+  "Tops","Bottoms","Dresses & Jumpsuits","Outerwear",
+  "Knitwear","Shoes","Bags","Accessories","Swimwear","Sportswear","Other",
+];
+const MONTHS = [
+  "January","February","March","April","May","June",
+  "July","August","September","October","November","December",
+];
+
+// Top-to-bottom dressing order
+const ITEM_ORDER = [
+  "Outerwear","Knitwear","Tops","Dresses & Jumpsuits",
+  "Swimwear","Sportswear","Bottoms","Shoes","Bags","Accessories","Other",
+];
+
+const DEFAULT_OUTFIT_CATS = [
+  { id:"cat-work",   name:"Work"   },
+  { id:"cat-sport",  name:"Sport"  },
+  { id:"cat-formal", name:"Formal" },
+];
+
+const C = {
+  bg:          "#F7F3EE",
+  surface:     "#FEFDFB",
+  text:        "#0F0F0F",
+  muted:       "#828282",
+  border:      "#E2DDD6",
+  accent:      "#B5472A",
+  accentLight: "#F5EBE7",
+  subtle:      "#EDECE6",
+};
+
+const inp = {
+  width:"100%", padding:"10px 12px",
+  border:`1px solid ${C.border}`, borderRadius:6,
+  background:C.surface, color:C.text,
+  fontSize:14, outline:"none",
+};
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+function formatDate({ specificity, year, month, full } = {}) {
+  if (specificity === "year")       return year ? String(year) : null;
+  if (specificity === "month-year") return (month && year) ? `${MONTHS[month-1]} ${year}` : null;
+  if (specificity === "full" && full)
+    return new Date(full + "T00:00:00").toLocaleDateString("en-GB",
+      { day:"numeric", month:"long", year:"numeric" });
+  return null;
+}
+
+function sortItemsByLayer(itemList) {
+  return [...itemList].sort((a, b) => {
+    const ai = ITEM_ORDER.indexOf(a.category);
+    const bi = ITEM_ORDER.indexOf(b.category);
+    return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi);
+  });
+}
+
+// ─── IndexedDB ── persists directory handles + image fallback ─────────────────
+const _IDB = (() => {
+  let _db = null;
+  function open() {
+    if (_db) return Promise.resolve(_db);
+    return new Promise((res, rej) => {
+      const req = indexedDB.open('WardrobeDB', 1);
+      req.onupgradeneeded = e => e.target.result.createObjectStore('kv');
+      req.onsuccess = e => { _db = e.target.result; res(_db); };
+      req.onerror  = e => rej(e.target.error);
+    });
+  }
+  return {
+    async get(k) {
+      const d = await open();
+      return new Promise((res, rej) => {
+        const r = d.transaction('kv','readonly').objectStore('kv').get(k);
+        r.onsuccess = () => res(r.result ?? null);
+        r.onerror   = () => rej(r.error);
+      });
+    },
+    async set(k, v) {
+      const d = await open();
+      return new Promise((res, rej) => {
+        const tx = d.transaction('kv','readwrite');
+        tx.objectStore('kv').put(v, k);
+        tx.oncomplete = res;
+        tx.onerror    = () => rej(tx.error);
+      });
+    },
+    async del(k) {
+      const d = await open();
+      return new Promise((res, rej) => {
+        const tx = d.transaction('kv','readwrite');
+        tx.objectStore('kv').delete(k);
+        tx.oncomplete = res;
+        tx.onerror    = () => rej(tx.error);
+      });
+    },
+  };
+})();
+
+// ─── File System Access API ── real files in a user-chosen folder ─────────────
+// Works in Chrome on Android when served from localhost or HTTPS.
+// Falls back to IndexedDB silently when unavailable.
+const _FSA = (() => {
+  let _handle = null; // FileSystemDirectoryHandle
+
+  function available() {
+    return typeof window !== 'undefined' && 'showDirectoryPicker' in window;
+  }
+
+  // Load the saved handle from IDB and verify/re-request permission
+  async function getHandle() {
+    if (_handle) {
+      const p = await _handle.queryPermission({ mode:'readwrite' }).catch(() => 'denied');
+      if (p === 'granted') return _handle;
+      const r = await _handle.requestPermission({ mode:'readwrite' }).catch(() => 'denied');
+      if (r === 'granted') return _handle;
+    }
+    const saved = await _IDB.get('__dir_handle__').catch(() => null);
+    if (saved) {
+      _handle = saved;
+      const p = await _handle.queryPermission({ mode:'readwrite' }).catch(() => 'denied');
+      if (p === 'granted') return _handle;
+      const r = await _handle.requestPermission({ mode:'readwrite' }).catch(() => 'denied');
+      if (r === 'granted') return _handle;
+    }
+    return null;
+  }
+
+  return {
+    available,
+    // Returns the saved folder name without requesting permission (safe to call on load)
+    async savedName() {
+      const saved = await _IDB.get('__dir_handle__').catch(() => null);
+      return saved ? saved.name : null;
+    },
+    // Prompt the user to pick a folder — must be called from a click handler
+    async pickDir() {
+      if (!available()) return null;
+      try {
+        _handle = await window.showDirectoryPicker({ mode:'readwrite', startIn:'pictures' });
+        await _IDB.set('__dir_handle__', _handle);
+        return _handle.name;
+      } catch { return null; }
+    },
+    async save(id, dataUrl) {
+      const h = await getHandle();
+      if (!h) return false;
+      try {
+        const blob = await fetch(dataUrl).then(r => r.blob());
+        const fh   = await h.getFileHandle(`${id}.jpg`, { create:true });
+        const wr   = await fh.createWritable();
+        await wr.write(blob);
+        await wr.close();
+        return true;
+      } catch (e) { console.warn('FSA save failed', e); return false; }
+    },
+    async load(id) {
+      const h = await getHandle();
+      if (!h) return null;
+      try {
+        const fh   = await h.getFileHandle(`${id}.jpg`);
+        const file = await fh.getFile();
+        return await new Promise(res => {
+          const r = new FileReader();
+          r.onload = e => res(e.target.result);
+          r.readAsDataURL(file);
+        });
+      } catch { return null; }
+    },
+    async del(id) {
+      const h = await getHandle();
+      if (!h) return;
+      h.removeEntry(`${id}.jpg`).catch(() => {});
+    },
+  };
+})();
+
+// ─── Image compression ────────────────────────────────────────────────────────
+function compressImage(dataUrl, maxDim = 1400, quality = 0.82) {
+  return new Promise(resolve => {
+    const img = new Image();
+    img.onload = () => {
+      const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+      const w = Math.round(img.width  * scale);
+      const h = Math.round(img.height * scale);
+      const canvas = document.createElement('canvas');
+      canvas.width = w; canvas.height = h;
+      canvas.getContext('2d').drawImage(img, 0, 0, w, h);
+      resolve(canvas.toDataURL('image/jpeg', quality));
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+
+// ─── Unified storage helpers ──────────────────────────────────────────────────
+async function sGet(key) {
+  if (key.startsWith('wdrb-img-')) {
+    const id = key.replace('wdrb-img-', '');
+    // Try FSA (real folder) first, fall back to IDB
+    if (_FSA.available()) {
+      const img = await _FSA.load(id);
+      if (img) return img;
+    }
+    return _IDB.get(key);
+  }
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+async function sSet(key, val) {
+  if (key.startsWith('wdrb-img-')) {
+    const id = key.replace('wdrb-img-', '');
+    if (_FSA.available()) {
+      const ok = await _FSA.save(id, val);
+      if (ok) return; // saved to real folder — don't double-store in IDB
+    }
+    await _IDB.set(key, val);
+    return;
+  }
+  try { localStorage.setItem(key, val); } catch {}
+}
+async function sDel(key) {
+  if (key.startsWith('wdrb-img-')) {
+    const id = key.replace('wdrb-img-', '');
+    if (_FSA.available()) _FSA.del(id);
+    _IDB.del(key); // clean up IDB copy too if present
+    return;
+  }
+  try { localStorage.removeItem(key); } catch {}
+}
+
+// ─── Photo Upload ─────────────────────────────────────────────────────────────
+
+function PhotoUpload({ value, onChange }) {
+  const ref = useRef();
+  async function pick(e) {
+    const f = e.target.files[0];
+    if (!f) return;
+    const r = new FileReader();
+    r.onload = async ev => {
+      const compressed = await compressImage(ev.target.result);
+      onChange(compressed);
+    };
+    r.readAsDataURL(f);
+  }
+  return (
+    <div onClick={() => ref.current.click()} style={{
+      height:220, borderRadius:10, cursor:"pointer", overflow:"hidden",
+      backgroundImage: value ? `url(${value})` : "none",
+      backgroundSize:"cover", backgroundPosition:"center",
+      backgroundColor:C.subtle,
+      border:`2px dashed ${value ? "transparent" : C.border}`,
+      display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"center",
+      position:"relative", transition:"border-color 0.2s",
+    }}>
+      {!value && <>
+        <div style={{ fontSize:30, marginBottom:8 }}>📷</div>
+        <div style={{ fontSize:12, color:C.muted }}>Click to upload photo</div>
+      </>}
+      {value && (
+        <div style={{
+          position:"absolute", bottom:0, left:0, right:0,
+          background:"linear-gradient(transparent,rgba(0,0,0,0.55))",
+          padding:"20px 12px 10px", textAlign:"center",
+          fontSize:12, color:"#fff", letterSpacing:"0.05em",
+        }}>Change photo</div>
+      )}
+      <input ref={ref} type="file" accept="image/*" style={{ display:"none" }} onChange={pick} />
+    </div>
+  );
+}
+
+// ─── Date Input ───────────────────────────────────────────────────────────────
+
+function DateInput({ value = { specificity:"year" }, onChange }) {
+  const { specificity } = value;
+  const yr = new Date().getFullYear();
+  const years = Array.from({ length:30 }, (_,i) => yr - i);
+  const upd = (k,v) => onChange({ ...value, [k]:v });
+  return (
+    <div style={{ display:"flex", flexDirection:"column", gap:8 }}>
+      <div style={{ display:"flex", gap:6, flexWrap:"wrap" }}>
+        {[["year","Year"],["month-year","Month + Year"],["full","Full date"]].map(([v,l]) => (
+          <button key={v} type="button" onClick={() => onChange({ ...value, specificity:v })} style={{
+            padding:"5px 11px", borderRadius:4, cursor:"pointer",
+            border:`1px solid ${specificity===v ? C.accent : C.border}`,
+            background: specificity===v ? C.accentLight : "transparent",
+            color: specificity===v ? C.accent : C.muted,
+            fontSize:11, fontWeight: specificity===v ? 500 : 400,
+          }}>{l}</button>
+        ))}
+      </div>
+      {specificity==="year" && (
+        <select style={inp} value={value.year||""} onChange={e => upd("year",+e.target.value)}>
+          <option value="">Select year</option>
+          {years.map(y => <option key={y} value={y}>{y}</option>)}
+        </select>
+      )}
+      {specificity==="month-year" && (
+        <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:8 }}>
+          <select style={inp} value={value.month||""} onChange={e => upd("month",+e.target.value)}>
+            <option value="">Month</option>
+            {MONTHS.map((m,i) => <option key={m} value={i+1}>{m}</option>)}
+          </select>
+          <select style={inp} value={value.year||""} onChange={e => upd("year",+e.target.value)}>
+            <option value="">Year</option>
+            {years.map(y => <option key={y} value={y}>{y}</option>)}
+          </select>
+        </div>
+      )}
+      {specificity==="full" && (
+        <input type="date" style={inp} value={value.full||""}
+          max={new Date().toISOString().slice(0,10)}
+          onChange={e => upd("full",e.target.value)} />
+      )}
+    </div>
+  );
+}
+
+// ─── Form Field Wrapper ───────────────────────────────────────────────────────
+
+function Field({ label, children }) {
+  return (
+    <div style={{ display:"flex", flexDirection:"column", gap:6 }}>
+      <div style={{ fontSize:10, fontWeight:500, letterSpacing:"0.09em", textTransform:"uppercase", color:C.muted }}>{label}</div>
+      {children}
+    </div>
+  );
+}
+
+// ─── Inline Custom Field Creator ─────────────────────────────────────────────
+
+function CustomFieldCreator({ onAdd, onCancel }) {
+  const [name,    setName]    = useState("");
+  const [type,    setType]    = useState("text");
+  const [optInput,setOptInput]= useState("");
+  const [options, setOptions] = useState([]);
+  const [err,     setErr]     = useState("");
+
+  function addOption() {
+    const v = optInput.trim();
+    if (!v) return;
+    if (options.includes(v)) { setErr("Already added"); return; }
+    setOptions(o => [...o, v]);
+    setOptInput("");
+    setErr("");
+  }
+
+  function confirm() {
+    if (!name.trim()) { setErr("Field name required"); return; }
+    if (type === "select" && options.length < 1) { setErr("Add at least one option"); return; }
+    onAdd({ id:`cf-${Date.now()}`, name:name.trim(), type, options: type==="select" ? options : [] });
+  }
+
+  return (
+    <div style={{ background:C.subtle, borderRadius:10, padding:"14px", border:`1px solid ${C.border}` }}>
+      <div style={{ fontSize:10, fontWeight:500, letterSpacing:"0.09em", textTransform:"uppercase", color:C.muted, marginBottom:12 }}>
+        New Custom Field
+      </div>
+      <div style={{ display:"flex", flexDirection:"column", gap:10 }}>
+        <input style={inp} value={name} placeholder="Field name (e.g. Season, Material)"
+          onChange={e => { setName(e.target.value); setErr(""); }} />
+
+        {/* Type selector */}
+        <div style={{ display:"flex", gap:6 }}>
+          {[["text","Text"],["select","Dropdown"],["number","Number"]].map(([v,l]) => (
+            <button key={v} type="button" onClick={() => { setType(v); setErr(""); }} style={{
+              flex:1, padding:"7px 4px", borderRadius:6, cursor:"pointer", fontSize:11,
+              border:`1px solid ${type===v ? C.accent : C.border}`,
+              background: type===v ? C.accentLight : "transparent",
+              color: type===v ? C.accent : C.muted, fontWeight: type===v ? 500 : 400,
+            }}>{l}</button>
+          ))}
+        </div>
+
+        {/* Dropdown options */}
+        {type === "select" && (
+          <div>
+            <div style={{ display:"flex", gap:6, marginBottom:6 }}>
+              <input style={{ ...inp, flex:1 }} value={optInput} placeholder="Add option…"
+                onChange={e => { setOptInput(e.target.value); setErr(""); }}
+                onKeyDown={e => e.key==="Enter" && addOption()} />
+              <button type="button" onClick={addOption} style={{
+                padding:"8px 12px", background:C.text, color:"#fff", border:"none",
+                borderRadius:6, cursor:"pointer", fontSize:13, fontWeight:500, whiteSpace:"nowrap",
+              }}>+ Add</button>
+            </div>
+            {options.length > 0 && (
+              <div style={{ display:"flex", flexWrap:"wrap", gap:5 }}>
+                {options.map(o => (
+                  <span key={o} style={{
+                    display:"inline-flex", alignItems:"center", gap:4,
+                    padding:"3px 9px", borderRadius:12, background:C.surface,
+                    border:`1px solid ${C.border}`, fontSize:11,
+                  }}>
+                    {o}
+                    <button type="button" onClick={() => setOptions(prev => prev.filter(x=>x!==o))}
+                      style={{ background:"none", border:"none", cursor:"pointer", color:C.muted, fontSize:12, lineHeight:1, padding:0 }}>×</button>
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {err && <div style={{ fontSize:11, color:"#B03030" }}>{err}</div>}
+
+        <div style={{ display:"flex", gap:8 }}>
+          <button type="button" onClick={onCancel} style={{
+            flex:1, padding:"9px", border:`1px solid ${C.border}`, borderRadius:7,
+            background:"transparent", cursor:"pointer", fontSize:13, color:C.muted,
+          }}>Cancel</button>
+          <button type="button" onClick={confirm} style={{
+            flex:2, padding:"9px", border:"none", borderRadius:7,
+            background:C.text, color:"#fff", cursor:"pointer", fontSize:13, fontWeight:500,
+          }}>Create Field</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── Add / Edit Clothing Modal ────────────────────────────────────────────────
+
+function ItemModal({ item, customFields, onSaveCustomFields, onSave, onClose }) {
+  const blank = { name:"", category:"", brand:"", size:"", color:"",
+    washingInstructions:"", datePurchased:{ specificity:"year" }, notes:"", image:null, customValues:{} };
+  const [form,       setForm]       = useState(item ? { ...blank, ...item, customValues: item.customValues||{} } : blank);
+  const [saving,     setSaving]     = useState(false);
+  const [err,        setErr]        = useState("");
+  const [showNewField, setShowNewField] = useState(false);
+  const [localFields,  setLocalFields]  = useState(customFields || []);
+  const set = (k,v) => setForm(f => ({ ...f, [k]:v }));
+  const setCV = (fid,v) => setForm(f => ({ ...f, customValues:{ ...f.customValues, [fid]:v } }));
+
+  // Sync if parent updates
+  useEffect(() => { setLocalFields(customFields||[]); }, [customFields]);
+
+  async function handleAddField(def) {
+    const updated = [...localFields, def];
+    setLocalFields(updated);
+    await onSaveCustomFields(updated);
+    setShowNewField(false);
+  }
+
+  async function handleDeleteField(id) {
+    const updated = localFields.filter(f => f.id !== id);
+    setLocalFields(updated);
+    await onSaveCustomFields(updated);
+    // Remove from form too
+    const cv = { ...form.customValues };
+    delete cv[id];
+    setForm(f => ({ ...f, customValues:cv }));
+  }
+
+  async function submit() {
+    if (!form.name.trim()) { setErr("Please add a name for this item."); return; }
+    setSaving(true);
+    await onSave({ ...form, customValues: form.customValues||{} });
+    setSaving(false);
+  }
+
+  return (
+    <div style={{
+      position:"fixed", inset:0, background:"rgba(0,0,0,0.48)", backdropFilter:"blur(5px)",
+      display:"flex", alignItems:"flex-end", justifyContent:"center", zIndex:200,
+    }} onClick={e => e.target===e.currentTarget && onClose()}>
+      <div style={{
+        background:C.surface, borderRadius:"18px 18px 0 0",
+        width:"100%", maxWidth:560, maxHeight:"92vh", overflowY:"auto",
+        paddingBottom:40,
+      }}>
+        <div style={{ height:4, width:40, borderRadius:2, background:C.border, margin:"12px auto 0" }} />
+        <div style={{ padding:"18px 24px 0" }}>
+          <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:20 }}>
+            <h2 style={{ fontFamily:"'Cormorant Garamond',serif", fontSize:22, fontWeight:600 }}>
+              {item ? "Edit Item" : "Add to Wardrobe"}
+            </h2>
+            <button onClick={onClose} style={{ background:"none", border:"none", cursor:"pointer", color:C.muted, fontSize:18 }}>✕</button>
+          </div>
+          <div style={{ display:"flex", flexDirection:"column", gap:16 }}>
+            <PhotoUpload value={form.image} onChange={v => set("image",v)} />
+            {err && <div style={{ fontSize:12, color:"#B03030", padding:"8px 12px", background:"#FDF0F0", borderRadius:6 }}>{err}</div>}
+            <Field label="Name *">
+              <input style={inp} value={form.name}
+                onChange={e => { set("name",e.target.value); setErr(""); }}
+                placeholder="e.g. White linen shirt" />
+            </Field>
+            <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:12 }}>
+              <Field label="Category">
+                <select style={inp} value={form.category} onChange={e => set("category",e.target.value)}>
+                  <option value="">Select…</option>
+                  {CATEGORIES.map(c => <option key={c} value={c}>{c}</option>)}
+                </select>
+              </Field>
+              <Field label="Brand">
+                <input style={inp} value={form.brand}
+                  onChange={e => set("brand",e.target.value)} placeholder="e.g. Arket" />
+              </Field>
+            </div>
+            <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:12 }}>
+              <Field label="Size / Dimensions">
+                <input style={inp} value={form.size}
+                  onChange={e => set("size",e.target.value)} placeholder="e.g. M, UK12, 32×30" />
+              </Field>
+              <Field label="Colour">
+                <input style={inp} value={form.color}
+                  onChange={e => set("color",e.target.value)} placeholder="e.g. Ivory" />
+              </Field>
+            </div>
+            <Field label="Washing Instructions">
+              <textarea style={{ ...inp, height:72, resize:"vertical" }}
+                value={form.washingInstructions}
+                onChange={e => set("washingInstructions",e.target.value)}
+                placeholder="e.g. Hand wash 30°C, do not tumble dry" />
+            </Field>
+            <Field label="Date Purchased">
+              <DateInput value={form.datePurchased} onChange={v => set("datePurchased",v)} />
+            </Field>
+            <Field label="Notes">
+              <textarea style={{ ...inp, height:72, resize:"vertical" }}
+                value={form.notes}
+                onChange={e => set("notes",e.target.value)}
+                placeholder="Any additional notes…" />
+            </Field>
+
+            {/* ── Custom fields ── */}
+            {localFields.length > 0 && (
+              <div style={{ display:"flex", flexDirection:"column", gap:12,
+                paddingTop:14, borderTop:`1px solid ${C.border}` }}>
+                <div style={{ fontSize:10, fontWeight:500, letterSpacing:"0.09em",
+                  textTransform:"uppercase", color:C.muted }}>Custom Fields</div>
+                {localFields.map(field => (
+                  <div key={field.id} style={{ display:"flex", flexDirection:"column", gap:6 }}>
+                    <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center" }}>
+                      <div style={{ fontSize:10, fontWeight:500, letterSpacing:"0.09em",
+                        textTransform:"uppercase", color:C.muted }}>{field.name}</div>
+                      <button type="button" onClick={() => handleDeleteField(field.id)} style={{
+                        background:"none", border:"none", cursor:"pointer",
+                        color:C.muted, fontSize:11, padding:"1px 4px",
+                      }} title="Remove this field">✕</button>
+                    </div>
+                    {field.type === "text" && (
+                      <input style={inp} value={form.customValues?.[field.id]||""}
+                        onChange={e => setCV(field.id, e.target.value)}
+                        placeholder={`Enter ${field.name.toLowerCase()}…`} />
+                    )}
+                    {field.type === "number" && (
+                      <input type="number" style={inp} value={form.customValues?.[field.id]||""}
+                        onChange={e => setCV(field.id, e.target.value)}
+                        placeholder="0" />
+                    )}
+                    {field.type === "select" && (
+                      <select style={inp} value={form.customValues?.[field.id]||""}
+                        onChange={e => setCV(field.id, e.target.value)}>
+                        <option value="">Select…</option>
+                        {field.options.map(o => <option key={o} value={o}>{o}</option>)}
+                      </select>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* ── Add field / creator ── */}
+            {showNewField ? (
+              <CustomFieldCreator
+                onAdd={handleAddField}
+                onCancel={() => setShowNewField(false)} />
+            ) : (
+              <button type="button" onClick={() => setShowNewField(true)} style={{
+                padding:"9px", border:`1px dashed ${C.border}`, borderRadius:8,
+                background:"transparent", cursor:"pointer", color:C.muted,
+                fontSize:12, display:"flex", alignItems:"center", justifyContent:"center", gap:6,
+              }}>
+                <span style={{ fontSize:16, lineHeight:1 }}>+</span> Add custom field
+              </button>
+            )}
+
+            <button onClick={submit} disabled={saving} style={{
+              padding:"13px", background:C.text, color:"#fff",
+              border:"none", borderRadius:8, fontSize:14, fontWeight:500,
+              cursor:saving ? "not-allowed" : "pointer", opacity:saving ? 0.65 : 1,
+            }}>
+              {saving ? "Saving…" : item ? "Save Changes" : "Add to Wardrobe"}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── Clothing Card (Library) ──────────────────────────────────────────────────
+
+function ClothingCard({ item, onClick }) {
+  const [hov, setHov] = useState(false);
+  return (
+    <div onClick={onClick}
+      onMouseEnter={() => setHov(true)} onMouseLeave={() => setHov(false)}
+      style={{
+        background:C.surface, borderRadius:10, overflow:"hidden",
+        border:`1px solid ${C.border}`, cursor:"pointer",
+        transform: hov ? "translateY(-3px)" : "none",
+        boxShadow: hov ? "0 8px 24px rgba(0,0,0,0.09)" : "0 1px 4px rgba(0,0,0,0.04)",
+        transition:"transform 0.18s, box-shadow 0.18s",
+      }}>
+      <div style={{
+        aspectRatio:"3/4", backgroundColor:C.subtle,
+        backgroundImage: item.image ? `url(${item.image})` : "none",
+        backgroundSize:"cover", backgroundPosition:"center",
+        display:"flex", alignItems:"center", justifyContent:"center",
+      }}>
+        {!item.image && <span style={{ fontSize:32, opacity:0.35 }}>👗</span>}
+      </div>
+      <div style={{ padding:"10px 12px 12px" }}>
+        {item.category && (
+          <div style={{ fontSize:9, fontWeight:500, letterSpacing:"0.1em",
+            textTransform:"uppercase", color:C.accent, marginBottom:3 }}>{item.category}</div>
+        )}
+        <div style={{ fontFamily:"'Cormorant Garamond',serif", fontSize:15, fontWeight:500,
+          lineHeight:1.25, marginBottom:3, overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }}>
+          {item.name}
+        </div>
+        {item.brand && <div style={{ fontSize:11, color:C.muted, marginBottom:6 }}>{item.brand}</div>}
+        <div style={{ display:"flex", justifyContent:"space-between" }}>
+          <span style={{ fontSize:11, color:C.muted }}>Worn {item.timesWorn||0}×</span>
+          {item.outfitCount > 0 && (
+            <span style={{ fontSize:11, color:C.muted }}>{item.outfitCount} outfit{item.outfitCount!==1?"s":""}</span>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── Clothing Detail View ─────────────────────────────────────────────────────
+
+function DetailView({ item, customFields, onBack, onEdit, onDelete, onWorn }) {
+  const [confirmDel, setConfirmDel] = useState(false);
+  const dateStr = item.datePurchased ? formatDate(item.datePurchased) : null;
+
+  const coreDetails = [
+    { label:"Brand",               value:item.brand },
+    { label:"Size / Dimensions",   value:item.size },
+    { label:"Colour",              value:item.color },
+    { label:"Washing Instructions",value:item.washingInstructions },
+    { label:"Date Purchased",      value:dateStr },
+    { label:"Notes",               value:item.notes },
+  ].filter(d => d.value);
+
+  const customDetails = (customFields || [])
+    .map(f => ({ label:f.name, value: item.customValues?.[f.id] }))
+    .filter(d => d.value !== undefined && d.value !== "");
+
+  const details = [...coreDetails, ...customDetails];
+
+  return (
+    <div style={{ minHeight:"100vh", background:C.bg }}>
+      <div style={{
+        display:"flex", justifyContent:"space-between", alignItems:"center",
+        padding:"14px 20px", background:C.surface,
+        borderBottom:`1px solid ${C.border}`, position:"sticky", top:0, zIndex:10,
+      }}>
+        <button onClick={onBack} style={{ background:"none", border:"none", cursor:"pointer", color:C.text, fontSize:14, display:"flex", alignItems:"center", gap:6 }}>← Library</button>
+        <div style={{ display:"flex", gap:8 }}>
+          <button onClick={() => onEdit(item)} style={{ padding:"6px 14px", border:`1px solid ${C.border}`, borderRadius:6, background:"transparent", cursor:"pointer", fontSize:13, color:C.text }}>Edit</button>
+          <button onClick={() => setConfirmDel(true)} style={{ padding:"6px 14px", border:"1px solid #E0B0B0", borderRadius:6, background:"transparent", cursor:"pointer", fontSize:13, color:"#B03030" }}>Delete</button>
+        </div>
+      </div>
+      <div style={{ maxWidth:540, margin:"0 auto", padding:"24px 20px 80px" }}>
+        <div style={{
+          aspectRatio:"3/4", borderRadius:14, overflow:"hidden",
+          backgroundColor:C.subtle, marginBottom:24,
+          backgroundImage: item.image ? `url(${item.image})` : "none",
+          backgroundSize:"cover", backgroundPosition:"center",
+          display:"flex", alignItems:"center", justifyContent:"center",
+        }}>
+          {!item.image && <span style={{ fontSize:64, opacity:0.25 }}>👗</span>}
+        </div>
+        {item.category && (
+          <div style={{ fontSize:11, fontWeight:500, letterSpacing:"0.12em", textTransform:"uppercase", color:C.accent, marginBottom:6 }}>{item.category}</div>
+        )}
+        <h1 style={{ fontFamily:"'Cormorant Garamond',serif", fontSize:30, fontWeight:500, lineHeight:1.15, marginBottom:20 }}>{item.name}</h1>
+        <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr 1fr", gap:10, marginBottom:28 }}>
+          {[{ n:item.timesWorn||0, l:"Times Worn" },{ n:item.outfitCount||0, l:"Outfits" }].map(({ n,l }) => (
+            <div key={l} style={{ background:C.surface, border:`1px solid ${C.border}`, borderRadius:10, padding:"14px 8px", textAlign:"center" }}>
+              <div style={{ fontFamily:"'Cormorant Garamond',serif", fontSize:30, fontWeight:500 }}>{n}</div>
+              <div style={{ fontSize:9, color:C.muted, letterSpacing:"0.09em", textTransform:"uppercase", marginTop:3 }}>{l}</div>
+            </div>
+          ))}
+          <button onClick={() => onWorn(item)} style={{
+            background:C.text, color:"#fff", border:"none", borderRadius:10,
+            cursor:"pointer", fontSize:12, fontWeight:500, lineHeight:1.4,
+          }}>+ Log<br/>Wear</button>
+        </div>
+        {details.length > 0 && (
+          <div style={{ background:C.surface, border:`1px solid ${C.border}`, borderRadius:12, overflow:"hidden" }}>
+            {details.map((d,i) => (
+              <div key={d.label} style={{ padding:"14px 18px", borderBottom: i<details.length-1 ? `1px solid ${C.border}` : "none" }}>
+                <div style={{ fontSize:9, fontWeight:500, letterSpacing:"0.09em", textTransform:"uppercase", color:C.muted, marginBottom:4 }}>{d.label}</div>
+                <div style={{ fontSize:14, lineHeight:1.55 }}>{d.value}</div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+      {confirmDel && (
+        <div style={{ position:"fixed", inset:0, background:"rgba(0,0,0,0.48)", display:"flex", alignItems:"center", justifyContent:"center", zIndex:100 }}>
+          <div style={{ background:C.surface, borderRadius:14, padding:"28px 24px", maxWidth:320, width:"90%", textAlign:"center" }}>
+            <div style={{ fontFamily:"'Cormorant Garamond',serif", fontSize:22, marginBottom:10 }}>Remove this item?</div>
+            <div style={{ fontSize:13, color:C.muted, marginBottom:24, lineHeight:1.6 }}>
+              <strong style={{ color:C.text }}>{item.name}</strong> will be permanently removed from your wardrobe.
+            </div>
+            <div style={{ display:"flex", gap:10 }}>
+              <button onClick={() => setConfirmDel(false)} style={{ flex:1, padding:"11px", border:`1px solid ${C.border}`, borderRadius:8, background:"transparent", cursor:"pointer", fontSize:14 }}>Cancel</button>
+              <button onClick={() => onDelete(item.id)} style={{ flex:1, padding:"11px", border:"none", borderRadius:8, background:"#B03030", color:"#fff", cursor:"pointer", fontSize:14 }}>Delete</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ─── Outfit Item Picker (inside outfit modal) ─────────────────────────────────
+
+function ItemPicker({ items, selectedIds, onChange }) {
+  const [q, setQ] = useState("");
+  const [catF, setCatF] = useState("All");
+  const usedCats = ["All", ...CATEGORIES.filter(c => items.some(i => i.category===c))];
+  const filtered = items.filter(item => {
+    const cOk = catF==="All" || item.category===catF;
+    const sq = q.toLowerCase();
+    const sOk = !sq || item.name?.toLowerCase().includes(sq) || item.brand?.toLowerCase().includes(sq);
+    return cOk && sOk;
+  });
+  const toggle = id => {
+    if (selectedIds.includes(id)) onChange(selectedIds.filter(x => x!==id));
+    else onChange([...selectedIds, id]);
+  };
+  return (
+    <div>
+      <input value={q} onChange={e => setQ(e.target.value)}
+        placeholder="Search items…" style={{ ...inp, marginBottom:8 }} />
+      <div style={{ display:"flex", gap:5, flexWrap:"wrap", marginBottom:12 }}>
+        {usedCats.map(c => (
+          <button key={c} type="button" onClick={() => setCatF(c)} style={{
+            padding:"4px 10px", borderRadius:20, cursor:"pointer", fontSize:11,
+            border:`1px solid ${catF===c ? C.accent : C.border}`,
+            background: catF===c ? C.accentLight : "transparent",
+            color: catF===c ? C.accent : C.muted,
+          }}>{c}</button>
+        ))}
+      </div>
+      <div style={{ display:"grid", gridTemplateColumns:"repeat(3,1fr)", gap:8, maxHeight:240, overflowY:"auto" }}>
+        {filtered.map(item => {
+          const sel = selectedIds.includes(item.id);
+          return (
+            <div key={item.id} onClick={() => toggle(item.id)} style={{
+              borderRadius:8, overflow:"hidden", cursor:"pointer",
+              border:`2px solid ${sel ? C.accent : C.border}`,
+              background: sel ? C.accentLight : C.surface,
+              transition:"border-color 0.15s, background 0.15s",
+              position:"relative",
+            }}>
+              <div style={{
+                aspectRatio:"1/1", backgroundColor:C.subtle,
+                backgroundImage: item.image ? `url(${item.image})` : "none",
+                backgroundSize:"cover", backgroundPosition:"center",
+                display:"flex", alignItems:"center", justifyContent:"center",
+              }}>
+                {!item.image && <span style={{ fontSize:20, opacity:0.35 }}>👗</span>}
+              </div>
+              {sel && (
+                <div style={{
+                  position:"absolute", top:4, right:4, width:18, height:18,
+                  borderRadius:"50%", background:C.accent, color:"#fff",
+                  fontSize:10, display:"flex", alignItems:"center", justifyContent:"center",
+                }}>✓</div>
+              )}
+              <div style={{ padding:"5px 6px 6px" }}>
+                <div style={{ fontSize:10, overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap", fontWeight:500 }}>{item.name}</div>
+                {item.category && <div style={{ fontSize:9, color:C.muted }}>{item.category}</div>}
+              </div>
+            </div>
+          );
+        })}
+        {filtered.length===0 && (
+          <div style={{ gridColumn:"1/-1", textAlign:"center", padding:"24px 0", color:C.muted, fontSize:13 }}>
+            No items found
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ─── Outfit Create / Edit Modal ───────────────────────────────────────────────
+
+function OutfitModal({ outfit, outfitCats, clothingItems, onSave, onClose }) {
+  const blank = { name:"", categoryId:"", itemIds:[], notes:"" };
+  const [form, setForm] = useState(outfit ? { ...blank, ...outfit } : blank);
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState("");
+  const [step, setStep] = useState("details"); // "details" | "items"
+  const set = (k,v) => setForm(f => ({ ...f, [k]:v }));
+
+  const selectedItems = sortItemsByLayer(
+    clothingItems.filter(i => form.itemIds.includes(i.id))
+  );
+
+  async function submit() {
+    if (!form.name.trim()) { setErr("Please give this outfit a name."); setStep("details"); return; }
+    setSaving(true);
+    await onSave(form);
+    setSaving(false);
+  }
+
+  return (
+    <div style={{
+      position:"fixed", inset:0, background:"rgba(0,0,0,0.48)", backdropFilter:"blur(5px)",
+      display:"flex", alignItems:"flex-end", justifyContent:"center", zIndex:200,
+    }} onClick={e => e.target===e.currentTarget && onClose()}>
+      <div style={{
+        background:C.surface, borderRadius:"18px 18px 0 0",
+        width:"100%", maxWidth:560, maxHeight:"92vh", overflowY:"auto", paddingBottom:40,
+      }}>
+        <div style={{ height:4, width:40, borderRadius:2, background:C.border, margin:"12px auto 0" }} />
+        <div style={{ padding:"18px 24px 0" }}>
+          {/* Header */}
+          <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:18 }}>
+            <h2 style={{ fontFamily:"'Cormorant Garamond',serif", fontSize:22, fontWeight:600 }}>
+              {outfit ? "Edit Outfit" : "New Outfit"}
+            </h2>
+            <button onClick={onClose} style={{ background:"none", border:"none", cursor:"pointer", color:C.muted, fontSize:18 }}>✕</button>
+          </div>
+
+          {/* Step tabs */}
+          <div style={{ display:"flex", gap:0, marginBottom:20, borderRadius:8, overflow:"hidden", border:`1px solid ${C.border}` }}>
+            {[["details","1. Details"],["items","2. Items"]].map(([s,l]) => (
+              <button key={s} type="button" onClick={() => setStep(s)} style={{
+                flex:1, padding:"9px", border:"none", cursor:"pointer",
+                background: step===s ? C.text : "transparent",
+                color: step===s ? "#fff" : C.muted,
+                fontSize:12, fontWeight:500, transition:"all 0.15s",
+              }}>{l}</button>
+            ))}
+          </div>
+
+          {err && <div style={{ fontSize:12, color:"#B03030", padding:"8px 12px", background:"#FDF0F0", borderRadius:6, marginBottom:12 }}>{err}</div>}
+
+          {step==="details" && (
+            <div style={{ display:"flex", flexDirection:"column", gap:14 }}>
+              <Field label="Outfit Name *">
+                <input style={inp} value={form.name}
+                  onChange={e => { set("name",e.target.value); setErr(""); }}
+                  placeholder="e.g. Monday Meeting Look" />
+              </Field>
+              <Field label="Category">
+                <select style={inp} value={form.categoryId} onChange={e => set("categoryId",e.target.value)}>
+                  <option value="">No category</option>
+                  {outfitCats.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                </select>
+              </Field>
+              <Field label="Notes">
+                <textarea style={{ ...inp, height:80, resize:"vertical" }}
+                  value={form.notes}
+                  onChange={e => set("notes",e.target.value)}
+                  placeholder="Occasion, season, styling tips…" />
+              </Field>
+              <button type="button" onClick={() => setStep("items")} style={{
+                padding:"12px", background:C.text, color:"#fff",
+                border:"none", borderRadius:8, fontSize:14, fontWeight:500, cursor:"pointer",
+              }}>Next: Pick Items →</button>
+            </div>
+          )}
+
+          {step==="items" && (
+            <div style={{ display:"flex", flexDirection:"column", gap:14 }}>
+              {/* Selected preview (top to bottom) */}
+              {selectedItems.length > 0 && (
+                <div style={{ background:C.subtle, borderRadius:8, padding:"10px 12px" }}>
+                  <div style={{ fontSize:9, fontWeight:500, letterSpacing:"0.09em", textTransform:"uppercase", color:C.muted, marginBottom:8 }}>
+                    Selected — Head to Toe
+                  </div>
+                  <div style={{ display:"flex", flexDirection:"column", gap:6 }}>
+                    {selectedItems.map(item => (
+                      <div key={item.id} style={{ display:"flex", alignItems:"center", gap:8 }}>
+                        <div style={{
+                          width:36, height:36, borderRadius:6, flexShrink:0,
+                          backgroundColor:C.border,
+                          backgroundImage: item.image ? `url(${item.image})` : "none",
+                          backgroundSize:"cover", backgroundPosition:"center",
+                          display:"flex", alignItems:"center", justifyContent:"center",
+                        }}>
+                          {!item.image && <span style={{ fontSize:14, opacity:0.4 }}>👗</span>}
+                        </div>
+                        <div>
+                          <div style={{ fontSize:12, fontWeight:500 }}>{item.name}</div>
+                          {item.category && <div style={{ fontSize:10, color:C.muted }}>{item.category}</div>}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <ItemPicker items={clothingItems} selectedIds={form.itemIds}
+                onChange={ids => set("itemIds",ids)} />
+
+              <button onClick={submit} disabled={saving} style={{
+                padding:"12px", background:C.accent, color:"#fff",
+                border:"none", borderRadius:8, fontSize:14, fontWeight:500,
+                cursor:saving ? "not-allowed" : "pointer", opacity:saving ? 0.65 : 1,
+              }}>
+                {saving ? "Saving…" : outfit ? "Save Changes" : `Save Outfit${form.itemIds.length > 0 ? ` (${form.itemIds.length} items)` : ""}`}
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── Outfit Card ──────────────────────────────────────────────────────────────
+
+function OutfitCard({ outfit, clothingItems, outfitCats, onClick }) {
+  const [hov, setHov] = useState(false);
+  const items = sortItemsByLayer(clothingItems.filter(i => outfit.itemIds.includes(i.id)));
+  const cat = outfitCats.find(c => c.id===outfit.categoryId);
+
+  return (
+    <div onClick={onClick}
+      onMouseEnter={() => setHov(true)} onMouseLeave={() => setHov(false)}
+      style={{
+        background:C.surface, borderRadius:12, overflow:"hidden",
+        border:`1px solid ${C.border}`, cursor:"pointer",
+        transform: hov ? "translateY(-3px)" : "none",
+        boxShadow: hov ? "0 8px 24px rgba(0,0,0,0.09)" : "0 1px 4px rgba(0,0,0,0.04)",
+        transition:"transform 0.18s, box-shadow 0.18s",
+      }}>
+
+      {/* Items stacked top-to-bottom */}
+      <div style={{ padding:"10px 10px 0" }}>
+        {items.length === 0 ? (
+          <div style={{
+            height:160, display:"flex", alignItems:"center", justifyContent:"center",
+            background:C.subtle, borderRadius:8,
+          }}>
+            <span style={{ fontSize:28, opacity:0.3 }}>✨</span>
+          </div>
+        ) : (
+          <div style={{ display:"flex", flexDirection:"column", gap:4 }}>
+            {items.slice(0,5).map((item, idx) => (
+              <div key={item.id} style={{
+                display:"flex", alignItems:"center", gap:8,
+                padding:"5px 6px", borderRadius:6,
+                background: idx % 2 === 0 ? C.subtle : "transparent",
+              }}>
+                <div style={{
+                  width:40, height:40, borderRadius:6, flexShrink:0,
+                  backgroundColor:C.border,
+                  backgroundImage: item.image ? `url(${item.image})` : "none",
+                  backgroundSize:"cover", backgroundPosition:"center",
+                  display:"flex", alignItems:"center", justifyContent:"center",
+                }}>
+                  {!item.image && <span style={{ fontSize:16, opacity:0.35 }}>👗</span>}
+                </div>
+                <div style={{ minWidth:0 }}>
+                  <div style={{ fontSize:11, fontWeight:500, overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }}>{item.name}</div>
+                  {item.category && <div style={{ fontSize:9, color:C.muted }}>{item.category}</div>}
+                </div>
+              </div>
+            ))}
+            {items.length > 5 && (
+              <div style={{ fontSize:10, color:C.muted, textAlign:"center", padding:"4px 0 2px" }}>
+                +{items.length-5} more
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Footer */}
+      <div style={{ padding:"10px 12px 12px", marginTop:8 }}>
+        {cat && (
+          <div style={{ fontSize:9, fontWeight:500, letterSpacing:"0.1em",
+            textTransform:"uppercase", color:C.accent, marginBottom:3 }}>{cat.name}</div>
+        )}
+        <div style={{ fontFamily:"'Cormorant Garamond',serif", fontSize:15, fontWeight:500,
+          overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }}>
+          {outfit.name}
+        </div>
+        <div style={{ fontSize:11, color:C.muted, marginTop:2 }}>
+          {items.length} item{items.length!==1?"s":""}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── Outfit Detail View ───────────────────────────────────────────────────────
+
+function OutfitDetailView({ outfit, clothingItems, outfitCats, onBack, onEdit, onDelete }) {
+  const [confirmDel, setConfirmDel] = useState(false);
+  const items = sortItemsByLayer(clothingItems.filter(i => outfit.itemIds.includes(i.id)));
+  const cat = outfitCats.find(c => c.id===outfit.categoryId);
+
+  return (
+    <div style={{ minHeight:"100vh", background:C.bg }}>
+      <div style={{
+        display:"flex", justifyContent:"space-between", alignItems:"center",
+        padding:"14px 20px", background:C.surface,
+        borderBottom:`1px solid ${C.border}`, position:"sticky", top:0, zIndex:10,
+      }}>
+        <button onClick={onBack} style={{ background:"none", border:"none", cursor:"pointer", color:C.text, fontSize:14, display:"flex", alignItems:"center", gap:6 }}>← Outfits</button>
+        <div style={{ display:"flex", gap:8 }}>
+          <button onClick={() => onEdit(outfit)} style={{ padding:"6px 14px", border:`1px solid ${C.border}`, borderRadius:6, background:"transparent", cursor:"pointer", fontSize:13, color:C.text }}>Edit</button>
+          <button onClick={() => setConfirmDel(true)} style={{ padding:"6px 14px", border:"1px solid #E0B0B0", borderRadius:6, background:"transparent", cursor:"pointer", fontSize:13, color:"#B03030" }}>Delete</button>
+        </div>
+      </div>
+
+      <div style={{ maxWidth:580, margin:"0 auto", padding:"28px 20px 80px" }}>
+        {cat && (
+          <div style={{ fontSize:11, fontWeight:500, letterSpacing:"0.12em",
+            textTransform:"uppercase", color:C.accent, marginBottom:6 }}>{cat.name}</div>
+        )}
+        <h1 style={{ fontFamily:"'Cormorant Garamond',serif", fontSize:30, fontWeight:500, lineHeight:1.15, marginBottom:6 }}>{outfit.name}</h1>
+        {outfit.notes && (
+          <p style={{ fontSize:13, color:C.muted, marginBottom:24, lineHeight:1.6 }}>{outfit.notes}</p>
+        )}
+
+        <div style={{ fontSize:10, fontWeight:500, letterSpacing:"0.1em",
+          textTransform:"uppercase", color:C.muted, marginBottom:14, marginTop: outfit.notes ? 0 : 24 }}>
+          Items — Head to Toe
+        </div>
+
+        {items.length === 0 ? (
+          <div style={{ textAlign:"center", padding:"48px 20px", color:C.muted, fontSize:13 }}>
+            No items added to this outfit yet. Hit Edit to add some.
+          </div>
+        ) : (
+          <div style={{ display:"flex", flexDirection:"column", gap:10 }}>
+            {items.map((item, idx) => (
+              <div key={item.id} style={{
+                display:"flex", alignItems:"center", gap:14,
+                background:C.surface, border:`1px solid ${C.border}`,
+                borderRadius:10, padding:"10px 14px", overflow:"hidden",
+              }}>
+                {/* Layer number */}
+                <div style={{
+                  width:22, height:22, borderRadius:"50%", flexShrink:0,
+                  background:C.subtle, display:"flex", alignItems:"center", justifyContent:"center",
+                  fontSize:10, color:C.muted, fontWeight:500,
+                }}>{idx+1}</div>
+
+                {/* Photo */}
+                <div style={{
+                  width:64, height:64, borderRadius:8, flexShrink:0,
+                  backgroundColor:C.subtle,
+                  backgroundImage: item.image ? `url(${item.image})` : "none",
+                  backgroundSize:"cover", backgroundPosition:"center",
+                  display:"flex", alignItems:"center", justifyContent:"center",
+                }}>
+                  {!item.image && <span style={{ fontSize:22, opacity:0.3 }}>👗</span>}
+                </div>
+
+                {/* Info */}
+                <div style={{ minWidth:0 }}>
+                  {item.category && (
+                    <div style={{ fontSize:9, fontWeight:500, letterSpacing:"0.09em",
+                      textTransform:"uppercase", color:C.accent, marginBottom:3 }}>{item.category}</div>
+                  )}
+                  <div style={{ fontFamily:"'Cormorant Garamond',serif", fontSize:17, fontWeight:500,
+                    overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }}>{item.name}</div>
+                  <div style={{ fontSize:11, color:C.muted, marginTop:2 }}>
+                    {[item.brand, item.size, item.color].filter(Boolean).join(" · ")}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {confirmDel && (
+        <div style={{ position:"fixed", inset:0, background:"rgba(0,0,0,0.48)", display:"flex", alignItems:"center", justifyContent:"center", zIndex:100 }}>
+          <div style={{ background:C.surface, borderRadius:14, padding:"28px 24px", maxWidth:320, width:"90%", textAlign:"center" }}>
+            <div style={{ fontFamily:"'Cormorant Garamond',serif", fontSize:22, marginBottom:10 }}>Delete this outfit?</div>
+            <div style={{ fontSize:13, color:C.muted, marginBottom:24, lineHeight:1.6 }}>
+              <strong style={{ color:C.text }}>{outfit.name}</strong> will be permanently removed.
+            </div>
+            <div style={{ display:"flex", gap:10 }}>
+              <button onClick={() => setConfirmDel(false)} style={{ flex:1, padding:"11px", border:`1px solid ${C.border}`, borderRadius:8, background:"transparent", cursor:"pointer", fontSize:14 }}>Cancel</button>
+              <button onClick={() => onDelete(outfit.id)} style={{ flex:1, padding:"11px", border:"none", borderRadius:8, background:"#B03030", color:"#fff", cursor:"pointer", fontSize:14 }}>Delete</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ─── Outfit Category Manager Modal ────────────────────────────────────────────
+
+function CatManagerModal({ outfitCats, onSave, onClose }) {
+  const [cats, setCats] = useState(outfitCats.map(c => ({ ...c })));
+  const [newName, setNewName] = useState("");
+  const [editId, setEditId] = useState(null);
+  const [editVal, setEditVal] = useState("");
+
+  function addCat() {
+    if (!newName.trim()) return;
+    setCats(prev => [...prev, { id:`cat-${Date.now()}`, name:newName.trim() }]);
+    setNewName("");
+  }
+  function deleteCat(id) { setCats(prev => prev.filter(c => c.id!==id)); }
+  function startEdit(c) { setEditId(c.id); setEditVal(c.name); }
+  function finishEdit(id) {
+    if (editVal.trim()) setCats(prev => prev.map(c => c.id===id ? { ...c, name:editVal.trim() } : c));
+    setEditId(null);
+  }
+
+  return (
+    <div style={{ position:"fixed", inset:0, background:"rgba(0,0,0,0.48)", backdropFilter:"blur(5px)",
+      display:"flex", alignItems:"center", justifyContent:"center", zIndex:300 }}
+      onClick={e => e.target===e.currentTarget && onClose()}>
+      <div style={{ background:C.surface, borderRadius:16, padding:"24px", width:"90%", maxWidth:380 }}>
+        <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:20 }}>
+          <h3 style={{ fontFamily:"'Cormorant Garamond',serif", fontSize:20 }}>Manage Categories</h3>
+          <button onClick={onClose} style={{ background:"none", border:"none", cursor:"pointer", color:C.muted, fontSize:18 }}>✕</button>
+        </div>
+
+        {/* List */}
+        <div style={{ display:"flex", flexDirection:"column", gap:6, marginBottom:16 }}>
+          {cats.map(c => (
+            <div key={c.id} style={{ display:"flex", alignItems:"center", gap:8,
+              padding:"8px 10px", borderRadius:8, border:`1px solid ${C.border}`, background:C.bg }}>
+              {editId===c.id ? (
+                <input value={editVal} onChange={e => setEditVal(e.target.value)}
+                  onBlur={() => finishEdit(c.id)}
+                  onKeyDown={e => e.key==="Enter" && finishEdit(c.id)}
+                  autoFocus
+                  style={{ ...inp, padding:"4px 8px", flex:1, fontSize:13 }} />
+              ) : (
+                <span style={{ flex:1, fontSize:14 }}>{c.name}</span>
+              )}
+              {editId!==c.id && (
+                <>
+                  <button onClick={() => startEdit(c)} style={{ background:"none", border:"none", cursor:"pointer", color:C.muted, fontSize:12, padding:"2px 6px" }}>Edit</button>
+                  <button onClick={() => deleteCat(c.id)} style={{ background:"none", border:"none", cursor:"pointer", color:"#B03030", fontSize:12, padding:"2px 6px" }}>✕</button>
+                </>
+              )}
+            </div>
+          ))}
+        </div>
+
+        {/* Add new */}
+        <div style={{ display:"flex", gap:8, marginBottom:20 }}>
+          <input value={newName} onChange={e => setNewName(e.target.value)}
+            onKeyDown={e => e.key==="Enter" && addCat()}
+            placeholder="New category name…"
+            style={{ ...inp, flex:1 }} />
+          <button onClick={addCat} style={{
+            padding:"10px 14px", background:C.text, color:"#fff",
+            border:"none", borderRadius:6, cursor:"pointer", fontSize:13, fontWeight:500, whiteSpace:"nowrap",
+          }}>+ Add</button>
+        </div>
+
+        <button onClick={() => onSave(cats)} style={{
+          width:"100%", padding:"12px", background:C.accent, color:"#fff",
+          border:"none", borderRadius:8, fontSize:14, fontWeight:500, cursor:"pointer",
+        }}>Save Categories</button>
+      </div>
+    </div>
+  );
+}
+
+// ─── Outfits Tab ──────────────────────────────────────────────────────────────
+
+function OutfitsTab({ outfits, outfitCats, clothingItems, onNewOutfit, onSelectOutfit, onCatsChange }) {
+  const [activeCat, setActiveCat] = useState("all");
+  const [showCatManager, setShowCatManager] = useState(false);
+
+  const filtered = outfits.filter(o =>
+    activeCat==="all" || o.categoryId===activeCat
+  );
+
+  return (
+    <div>
+      {/* Category subtab bar */}
+      <div style={{ display:"flex", alignItems:"center", gap:0, marginBottom:20, overflowX:"auto", paddingBottom:2 }}>
+        <div style={{ display:"flex", gap:4, flex:1, flexWrap:"nowrap" }}>
+          {[{ id:"all", name:"All" }, ...outfitCats].map(c => (
+            <button key={c.id} onClick={() => setActiveCat(c.id)} style={{
+              padding:"7px 16px", borderRadius:20, cursor:"pointer", whiteSpace:"nowrap",
+              border:`1px solid ${activeCat===c.id ? C.accent : C.border}`,
+              background: activeCat===c.id ? C.accentLight : "transparent",
+              color: activeCat===c.id ? C.accent : C.muted,
+              fontSize:12, fontWeight: activeCat===c.id ? 500 : 400,
+              transition:"all 0.15s",
+            }}>{c.name}{c.id!=="all" && outfits.filter(o=>o.categoryId===c.id).length > 0 ? ` (${outfits.filter(o=>o.categoryId===c.id).length})` : ""}</button>
+          ))}
+        </div>
+        <button onClick={() => setShowCatManager(true)} style={{
+          padding:"7px 11px", borderRadius:20, cursor:"pointer", flexShrink:0,
+          border:`1px solid ${C.border}`, background:"transparent",
+          color:C.muted, fontSize:12, marginLeft:4,
+        }} title="Manage categories">⚙</button>
+      </div>
+
+      {/* Count */}
+      <div style={{ fontSize:11, color:C.muted, marginBottom:16 }}>
+        {filtered.length} outfit{filtered.length!==1?"s":""}
+        {activeCat!=="all" && outfitCats.find(c=>c.id===activeCat) ? ` in ${outfitCats.find(c=>c.id===activeCat).name}` : ""}
+      </div>
+
+      {/* Grid */}
+      {filtered.length===0 ? (
+        <div style={{ textAlign:"center", padding:"60px 20px" }}>
+          <div style={{ fontSize:48, opacity:0.35, marginBottom:14 }}>✨</div>
+          <div style={{ fontFamily:"'Cormorant Garamond',serif", fontSize:24, marginBottom:8 }}>
+            {outfits.length===0 ? "No outfits yet" : "No outfits here"}
+          </div>
+          <div style={{ fontSize:13, color:C.muted, maxWidth:240, margin:"0 auto", lineHeight:1.65 }}>
+            {outfits.length===0 ? "Tap + to put together your first look." : "Try a different category."}
+          </div>
+        </div>
+      ) : (
+        <div style={{ display:"grid", gridTemplateColumns:"repeat(auto-fill,minmax(200px,1fr))", gap:14 }}>
+          {filtered.map(o => (
+            <OutfitCard key={o.id} outfit={o} clothingItems={clothingItems}
+              outfitCats={outfitCats} onClick={() => onSelectOutfit(o)} />
+          ))}
+        </div>
+      )}
+
+      {showCatManager && (
+        <CatManagerModal
+          outfitCats={outfitCats}
+          onSave={newCats => { onCatsChange(newCats); setShowCatManager(false); }}
+          onClose={() => setShowCatManager(false)} />
+      )}
+    </div>
+  );
+}
+
+// ─── Overview Tab ─────────────────────────────────────────────────────────────
+
+const PIE_PALETTE = [
+  "#B5472A","#D4845E","#8B6F5E","#5C7F6B","#4A7B9D","#8E6B9E",
+  "#C9A84C","#6B8E7F","#A05C7B","#7D9B4A","#C97B4A","#5B7EA6",
+];
+
+function PieChart({ data }) {
+  const [hovered, setHovered] = useState(null);
+  const SIZE = 260;
+  const cx = SIZE / 2, cy = SIZE / 2, r = 100, inner = 58;
+  const total = data.reduce((s, d) => s + d.value, 0);
+
+  if (total === 0) return null;
+
+  // Build slices
+  let angle = -Math.PI / 2;
+  const slices = data.map((d, i) => {
+    const frac  = d.value / total;
+    const start = angle;
+    const end   = angle + frac * 2 * Math.PI;
+    angle = end;
+    const lAngle = (start + end) / 2;
+    return { ...d, frac, start, end, color: PIE_PALETTE[i % PIE_PALETTE.length], lAngle };
+  });
+
+  function arcPath(s, e, expand = false) {
+    const rr = expand ? r + 7 : r;
+    const x1 = cx + rr * Math.cos(s), y1 = cy + rr * Math.sin(s);
+    const x2 = cx + rr * Math.cos(e), y2 = cy + rr * Math.sin(e);
+    const large = e - s > Math.PI ? 1 : 0;
+    const xi = cx + inner * Math.cos(s), yi = cy + inner * Math.sin(s);
+    const xj = cx + inner * Math.cos(e), yj = cy + inner * Math.sin(e);
+    return `M ${xi} ${yi} L ${x1} ${y1} A ${rr} ${rr} 0 ${large} 1 ${x2} ${y2} L ${xj} ${yj} A ${inner} ${inner} 0 ${large} 0 ${xi} ${yi} Z`;
+  }
+
+  const hov = hovered !== null ? slices[hovered] : null;
+
+  return (
+    <div style={{ display:"flex", flexDirection:"column", alignItems:"center" }}>
+      <svg width={SIZE} height={SIZE} viewBox={`0 0 ${SIZE} ${SIZE}`} style={{ overflow:"visible" }}>
+        {slices.map((s, i) => (
+          <path key={i} d={arcPath(s.start, s.end, hovered === i)}
+            fill={s.color}
+            opacity={hovered !== null && hovered !== i ? 0.45 : 1}
+            style={{ cursor:"pointer", transition:"opacity 0.2s, d 0.15s" }}
+            onMouseEnter={() => setHovered(i)}
+            onMouseLeave={() => setHovered(null)}
+          />
+        ))}
+        {/* Centre label */}
+        <text x={cx} y={cy - 10} textAnchor="middle"
+          style={{ fontFamily:"'Cormorant Garamond',serif", fontSize:28, fill:C.text, fontWeight:500 }}>
+          {hov ? hov.value : total}
+        </text>
+        <text x={cx} y={cy + 12} textAnchor="middle"
+          style={{ fontFamily:"'Jost',sans-serif", fontSize:10, fill:C.muted, letterSpacing:"0.08em", textTransform:"uppercase" }}>
+          {hov ? hov.label : "total items"}
+        </text>
+      </svg>
+    </div>
+  );
+}
+
+// ── Colour name → CSS hex mapping ────────────────────────────────────────────
+// Groups synonyms into canonical colour families with display hex values.
+const COLOUR_FAMILIES = [
+  { family:"Black",      hex:"#1A1A1A", keywords:["black","ebony","onyx","jet","charcoal","graphite","slate","anthracite","dark grey","dark gray","smoke"] },
+  { family:"White",      hex:"#F5F5F0", keywords:["white","ivory","cream","off-white","off white","ecru","pearl","snow","chalk","vanilla","linen","bone","eggshell"] },
+  { family:"Grey",       hex:"#9E9E9E", keywords:["grey","gray","silver","ash","stone","pewter","heather","marl","mid grey","light grey","dove"] },
+  { family:"Navy",       hex:"#1B2A4A", keywords:["navy","navy blue","midnight","midnight blue","indigo","dark blue","denim blue"] },
+  { family:"Blue",       hex:"#3B82F6", keywords:["blue","cobalt","royal blue","sky blue","baby blue","cornflower","powder blue","slate blue","teal blue","electric blue","cyan","turquoise","aqua","ocean","cerulean"] },
+  { family:"Green",      hex:"#4A7C59", keywords:["green","olive","khaki","sage","forest","emerald","mint","lime","hunter green","army green","bottle green","jade","moss","fern","pistachio","avocado"] },
+  { family:"Brown",      hex:"#8B5E3C", keywords:["brown","tan","camel","coffee","chocolate","mocha","cognac","rust","sienna","terra cotta","terracotta","terracotta","sand","beige","taupe","caramel","toffee","walnut","mahogany","chestnut"] },
+  { family:"Red",        hex:"#C0392B", keywords:["red","scarlet","crimson","burgundy","cherry","wine","bordeaux","maroon","ruby","tomato","brick","raspberry"] },
+  { family:"Pink",       hex:"#E8829A", keywords:["pink","blush","rose","fuchsia","hot pink","baby pink","dusty pink","mauve","coral pink","salmon pink","bubblegum","flamingo","pastel pink"] },
+  { family:"Orange",     hex:"#E8743B", keywords:["orange","burnt orange","amber","tangerine","coral","peach","apricot","mango","pumpkin","terracotta"] },
+  { family:"Yellow",     hex:"#F0C040", keywords:["yellow","mustard","gold","lemon","butter","canary","sunflower","honey","saffron","ochre","straw"] },
+  { family:"Purple",     hex:"#7E57C2", keywords:["purple","violet","lilac","lavender","plum","grape","amethyst","mulberry","aubergine","eggplant","mauve"] },
+  { family:"Multicolour",hex:"#B5472A", keywords:["multi","multicolour","multicolor","pattern","print","floral","stripe","check","plaid","tartan","houndstooth","leopard","animal print","tie dye"] },
+];
+
+function resolveColourFamily(rawColour) {
+  if (!rawColour) return null;
+  const lower = rawColour.toLowerCase().trim();
+  for (const cf of COLOUR_FAMILIES) {
+    for (const kw of cf.keywords) {
+      if (lower.includes(kw)) return cf;
+    }
+  }
+  return { family: rawColour, hex: "#BDBDBD" }; // Unknown → neutral swatch
+}
+
+// ─── Colour Palette display ───────────────────────────────────────────────────
+
+function ColourPalette({ items }) {
+  const [hovered, setHovered] = useState(null);
+
+  // Group items by colour family
+  const familyMap = {};
+  items.forEach(it => {
+    const cf = resolveColourFamily(it.color);
+    if (!cf) return;
+    if (!familyMap[cf.family]) familyMap[cf.family] = { ...cf, count: 0, itemNames: [] };
+    familyMap[cf.family].count++;
+    familyMap[cf.family].itemNames.push(it.name);
+  });
+
+  const palette = Object.values(familyMap).sort((a, b) => b.count - a.count);
+  const tagged  = items.filter(it => it.color).length;
+  const untagged = items.length - tagged;
+
+  if (palette.length === 0) {
+    return (
+      <div style={{ textAlign:"center", padding:"28px 0", color:C.muted, fontSize:13 }}>
+        Add colour info to your items to see your palette.
+      </div>
+    );
+  }
+
+  const maxCount = palette[0].count;
+
+  return (
+    <div>
+      {/* Swatch strip */}
+      <div style={{ display:"flex", borderRadius:10, overflow:"hidden", height:44, marginBottom:20 }}>
+        {palette.map(cf => (
+          <div key={cf.family}
+            onMouseEnter={() => setHovered(cf.family)}
+            onMouseLeave={() => setHovered(null)}
+            style={{
+              flex: cf.count,
+              background: cf.hex,
+              transition:"flex 0.35s ease",
+              cursor:"default",
+              flexShrink: hovered === cf.family ? 0 : undefined,
+              flexGrow: hovered === cf.family ? cf.count * 1.4 : cf.count,
+              position:"relative",
+              outline: hovered === cf.family ? `2px solid ${C.text}` : "none",
+            }}
+            title={`${cf.family}: ${cf.count} item${cf.count!==1?"s":""}`}
+          />
+        ))}
+      </div>
+
+      {/* Grid of swatches with labels */}
+      <div style={{ display:"grid", gridTemplateColumns:"repeat(auto-fill, minmax(90px, 1fr))", gap:10 }}>
+        {palette.map(cf => {
+          const pct = Math.round((cf.count / items.length) * 100);
+          const isLight = isColourLight(cf.hex);
+          return (
+            <div key={cf.family}
+              onMouseEnter={() => setHovered(cf.family)}
+              onMouseLeave={() => setHovered(null)}
+              style={{
+                borderRadius:10, overflow:"hidden",
+                border:`1px solid ${hovered===cf.family ? C.text : C.border}`,
+                transition:"border-color 0.15s, transform 0.15s",
+                transform: hovered===cf.family ? "translateY(-2px)" : "none",
+              }}>
+              {/* Colour block */}
+              <div style={{ height:52, background:cf.hex }} />
+              {/* Label */}
+              <div style={{ padding:"7px 8px 8px", background:C.surface }}>
+                <div style={{ fontSize:11, fontWeight:500, overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }}>{cf.family}</div>
+                <div style={{ fontSize:10, color:C.muted, marginTop:2 }}>
+                  {cf.count} item{cf.count!==1?"s":""} · {pct}%
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {untagged > 0 && (
+        <div style={{ fontSize:11, color:C.muted, marginTop:14 }}>
+          {untagged} item{untagged!==1?" have":" has"} no colour logged.
+        </div>
+      )}
+    </div>
+  );
+}
+
+function isColourLight(hex) {
+  const r = parseInt(hex.slice(1,3),16);
+  const g = parseInt(hex.slice(3,5),16);
+  const b = parseInt(hex.slice(5,7),16);
+  return (r*299 + g*587 + b*114) / 1000 > 160;
+}
+
+// ─── Overview Tab ─────────────────────────────────────────────────────────────
+
+function OverviewTab({ items, outfits, customFields, onSaveCustomFields }) {
+  const [metric, setMetric] = useState("count"); // "count" | "worn"
+
+  // Per-category data
+  const catData = CATEGORIES.map((cat, i) => {
+    const catItems = items.filter(it => it.category === cat);
+    return {
+      label: cat,
+      count: catItems.length,
+      worn:  catItems.reduce((s, it) => s + (it.timesWorn || 0), 0),
+      color: PIE_PALETTE[i % PIE_PALETTE.length],
+    };
+  }).filter(d => (metric === "count" ? d.count : d.worn) > 0)
+    .sort((a, b) => (metric === "count" ? b.count - a.count : b.worn - a.worn));
+
+  const pieData = catData.map(d => ({ label: d.label, value: metric === "count" ? d.count : d.worn }));
+
+  // Summary stats
+  const totalItems    = items.length;
+  const totalOutfits  = outfits.length;
+  const totalWorn     = items.reduce((s, it) => s + (it.timesWorn || 0), 0);
+  const avgWears      = totalItems > 0 ? (totalWorn / totalItems).toFixed(1) : 0;
+  const uniqueBrands  = new Set(items.map(i => i.brand).filter(Boolean)).size;
+  const neverWornCnt  = items.filter(it => !it.timesWorn || it.timesWorn === 0).length;
+  const topCat        = [...CATEGORIES].sort((a,b) =>
+    items.filter(i=>i.category===b).length - items.filter(i=>i.category===a).length
+  ).find(c => items.some(i => i.category === c));
+  const mostWorn      = [...items].sort((a,b) => (b.timesWorn||0)-(a.timesWorn||0))[0];
+
+  if (items.length === 0) {
+    return (
+      <div style={{ textAlign:"center", padding:"90px 20px" }}>
+        <div style={{ fontSize:52, opacity:0.35, marginBottom:16 }}>📊</div>
+        <div style={{ fontFamily:"'Cormorant Garamond',serif", fontSize:26, marginBottom:8 }}>No data yet</div>
+        <div style={{ fontSize:14, color:C.muted, lineHeight:1.65 }}>
+          Add items to your library and your overview will appear here.
+        </div>
+      </div>
+    );
+  }
+
+  const StatCard = ({ value, label, sub }) => (
+    <div style={{ background:C.surface, border:`1px solid ${C.border}`,
+      borderRadius:12, padding:"16px 10px 14px", textAlign:"center" }}>
+      <div style={{ fontFamily:"'Cormorant Garamond',serif", fontSize:30, fontWeight:500, lineHeight:1 }}>{value}</div>
+      <div style={{ fontSize:9, color:C.muted, letterSpacing:"0.1em", textTransform:"uppercase", marginTop:5 }}>{label}</div>
+      {sub && <div style={{ fontSize:10, color:C.accent, marginTop:4, fontWeight:500 }}>{sub}</div>}
+    </div>
+  );
+
+  return (
+    <div style={{ maxWidth:680, margin:"0 auto" }}>
+
+      {/* ── Stat summary grid ── */}
+      <div style={{ marginBottom:12 }}>
+        <div style={{ fontSize:10, fontWeight:500, letterSpacing:"0.1em", textTransform:"uppercase", color:C.muted, marginBottom:12 }}>
+          Wardrobe Summary
+        </div>
+        <div style={{ display:"grid", gridTemplateColumns:"repeat(3,1fr)", gap:10, marginBottom:10 }}>
+          <StatCard value={totalItems}   label="Items" />
+          <StatCard value={totalOutfits} label="Outfits" />
+          <StatCard value={uniqueBrands} label="Brands" />
+        </div>
+        <div style={{ display:"grid", gridTemplateColumns:"repeat(3,1fr)", gap:10, marginBottom:28 }}>
+          <StatCard value={totalWorn}   label="Total Wears" />
+          <StatCard value={avgWears}    label="Avg Wears" sub="per item" />
+          <StatCard value={neverWornCnt} label="Never Worn" sub={totalItems > 0 ? `${Math.round(neverWornCnt/totalItems*100)}% of wardrobe` : null} />
+        </div>
+      </div>
+
+      {/* ── Colour Palette ── */}
+      <div style={{ background:C.surface, border:`1px solid ${C.border}`, borderRadius:16, padding:"22px 20px 24px", marginBottom:20 }}>
+        <div style={{ display:"flex", justifyContent:"space-between", alignItems:"baseline", marginBottom:18 }}>
+          <h2 style={{ fontFamily:"'Cormorant Garamond',serif", fontSize:20, fontWeight:500 }}>
+            Colour Palette
+          </h2>
+          <div style={{ fontSize:11, color:C.muted }}>
+            {items.filter(i => i.color).length} of {totalItems} items tagged
+          </div>
+        </div>
+        <ColourPalette items={items} />
+      </div>
+
+      {/* ── Category breakdown pie ── */}
+      <div style={{ background:C.surface, border:`1px solid ${C.border}`, borderRadius:16, padding:"24px 20px 28px", marginBottom:20 }}>
+        <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:20 }}>
+          <h2 style={{ fontFamily:"'Cormorant Garamond',serif", fontSize:20, fontWeight:500 }}>
+            {metric === "count" ? "Items by Category" : "Wears by Category"}
+          </h2>
+          <div style={{ display:"flex", borderRadius:8, overflow:"hidden", border:`1px solid ${C.border}` }}>
+            {[["count","Items"],["worn","Wears"]].map(([v,l]) => (
+              <button key={v} onClick={() => setMetric(v)} style={{
+                padding:"5px 13px", border:"none", cursor:"pointer", fontSize:11,
+                background: metric===v ? C.text : "transparent",
+                color: metric===v ? "#fff" : C.muted,
+                fontWeight: metric===v ? 500 : 400,
+                transition:"all 0.15s",
+              }}>{l}</button>
+            ))}
+          </div>
+        </div>
+        <PieChart data={pieData} />
+        <div style={{ display:"flex", flexDirection:"column", gap:6, marginTop:20 }}>
+          {catData.map((d) => {
+            const val   = metric === "count" ? d.count : d.worn;
+            const total = catData.reduce((s, x) => s + (metric === "count" ? x.count : x.worn), 0);
+            const pct   = total > 0 ? Math.round((val / total) * 100) : 0;
+            return (
+              <div key={d.label} style={{ display:"flex", alignItems:"center", gap:10 }}>
+                <div style={{ width:10, height:10, borderRadius:2, flexShrink:0, background:d.color }} />
+                <div style={{ flex:1, fontSize:13 }}>{d.label}</div>
+                <div style={{ fontSize:13, fontWeight:500, color:C.text, minWidth:28, textAlign:"right" }}>{val}</div>
+                <div style={{ fontSize:11, color:C.muted, minWidth:34, textAlign:"right" }}>{pct}%</div>
+                <div style={{ width:80, height:5, borderRadius:3, background:C.subtle, overflow:"hidden" }}>
+                  <div style={{ height:"100%", width:`${pct}%`, background:d.color, borderRadius:3, transition:"width 0.4s" }} />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* ── Most worn ── */}
+      {mostWorn && mostWorn.timesWorn > 0 && (
+        <div style={{ background:C.surface, border:`1px solid ${C.border}`, borderRadius:16, padding:"20px", marginBottom:20 }}>
+          <div style={{ fontSize:10, fontWeight:500, letterSpacing:"0.1em", textTransform:"uppercase", color:C.muted, marginBottom:14 }}>
+            Most Worn Item
+          </div>
+          <div style={{ display:"flex", gap:14, alignItems:"center" }}>
+            <div style={{
+              width:64, height:64, borderRadius:10, flexShrink:0,
+              backgroundColor:C.subtle,
+              backgroundImage: mostWorn.image ? `url(${mostWorn.image})` : "none",
+              backgroundSize:"cover", backgroundPosition:"center",
+              display:"flex", alignItems:"center", justifyContent:"center",
+            }}>
+              {!mostWorn.image && <span style={{ fontSize:22, opacity:0.3 }}>👗</span>}
+            </div>
+            <div>
+              {mostWorn.category && (
+                <div style={{ fontSize:9, fontWeight:500, letterSpacing:"0.1em", textTransform:"uppercase", color:C.accent, marginBottom:4 }}>
+                  {mostWorn.category}
+                </div>
+              )}
+              <div style={{ fontFamily:"'Cormorant Garamond',serif", fontSize:18, fontWeight:500 }}>{mostWorn.name}</div>
+              <div style={{ fontSize:12, color:C.muted, marginTop:3 }}>Worn {mostWorn.timesWorn} time{mostWorn.timesWorn!==1?"s":""}</div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── Never worn ── */}
+      {neverWornCnt > 0 && (() => {
+        const neverWorn = items.filter(it => !it.timesWorn || it.timesWorn === 0);
+        return (
+          <div style={{ background:C.surface, border:`1px solid ${C.border}`, borderRadius:16, padding:"20px" }}>
+            <div style={{ display:"flex", justifyContent:"space-between", alignItems:"baseline", marginBottom:14 }}>
+              <div style={{ fontSize:10, fontWeight:500, letterSpacing:"0.1em", textTransform:"uppercase", color:C.muted }}>
+                Never Worn
+              </div>
+              <div style={{ fontSize:12, color:C.muted }}>{neverWorn.length} item{neverWorn.length!==1?"s":""}</div>
+            </div>
+            <div style={{ display:"flex", flexWrap:"wrap", gap:8 }}>
+              {neverWorn.slice(0,8).map(it => (
+                <div key={it.id} style={{
+                  width:48, height:48, borderRadius:8,
+                  backgroundColor:C.subtle,
+                  backgroundImage: it.image ? `url(${it.image})` : "none",
+                  backgroundSize:"cover", backgroundPosition:"center",
+                  display:"flex", alignItems:"center", justifyContent:"center",
+                  border:`1px solid ${C.border}`,
+                }} title={it.name}>
+                  {!it.image && <span style={{ fontSize:16, opacity:0.3 }}>👗</span>}
+                </div>
+              ))}
+              {neverWorn.length > 8 && (
+                <div style={{ width:48, height:48, borderRadius:8, backgroundColor:C.subtle,
+                  display:"flex", alignItems:"center", justifyContent:"center",
+                  border:`1px solid ${C.border}`, fontSize:11, color:C.muted, fontWeight:500 }}>
+                  +{neverWorn.length-8}
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ── Custom field breakdowns ── */}
+      {(customFields || []).filter(f => f.type === "select" || f.type === "text").map((field, fi) => {
+        const tally = {};
+        items.forEach(it => {
+          const val = it.customValues?.[field.id];
+          if (!val) return;
+          tally[val] = (tally[val] || 0) + 1;
+        });
+        const rows = Object.entries(tally)
+          .sort((a, b) => b[1] - a[1])
+          .map(([label, count], i) => ({ label, count, color: PIE_PALETTE[(fi * 4 + i) % PIE_PALETTE.length] }));
+        if (rows.length === 0) return null;
+        const total  = rows.reduce((s, r) => s + r.count, 0);
+        const tagged = items.filter(it => it.customValues?.[field.id]).length;
+        return (
+          <div key={field.id} style={{ background:C.surface, border:`1px solid ${C.border}`, borderRadius:16, padding:"22px 20px 24px", marginBottom:20 }}>
+            <div style={{ display:"flex", justifyContent:"space-between", alignItems:"baseline", marginBottom:16 }}>
+              <h2 style={{ fontFamily:"'Cormorant Garamond',serif", fontSize:20, fontWeight:500 }}>
+                {field.name}
+              </h2>
+              <div style={{ fontSize:11, color:C.muted }}>{tagged} of {totalItems} tagged</div>
+            </div>
+            {/* Proportional colour bar */}
+            <div style={{ display:"flex", borderRadius:8, overflow:"hidden", height:32, marginBottom:16 }}>
+              {rows.map(r => (
+                <div key={r.label} title={`${r.label}: ${r.count}`} style={{
+                  flex:r.count, background:r.color,
+                  display:"flex", alignItems:"center", justifyContent:"center", overflow:"hidden",
+                }}>
+                  {r.count / total > 0.12 && (
+                    <span style={{ fontSize:10, color:"#fff", fontWeight:500,
+                      whiteSpace:"nowrap", textShadow:"0 1px 2px rgba(0,0,0,0.3)", padding:"0 4px" }}>
+                      {r.label}
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+            {/* Legend rows */}
+            <div style={{ display:"flex", flexDirection:"column", gap:7 }}>
+              {rows.map(r => {
+                const pct = Math.round((r.count / total) * 100);
+                return (
+                  <div key={r.label} style={{ display:"flex", alignItems:"center", gap:10 }}>
+                    <div style={{ width:10, height:10, borderRadius:2, flexShrink:0, background:r.color }} />
+                    <div style={{ flex:1, fontSize:13 }}>{r.label}</div>
+                    <div style={{ fontSize:13, fontWeight:500, minWidth:24, textAlign:"right" }}>{r.count}</div>
+                    <div style={{ fontSize:11, color:C.muted, minWidth:34, textAlign:"right" }}>{pct}%</div>
+                    <div style={{ width:80, height:5, borderRadius:3, background:C.subtle, overflow:"hidden" }}>
+                      <div style={{ height:"100%", width:`${pct}%`, background:r.color, borderRadius:3, transition:"width 0.4s" }} />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        );
+      })}
+
+    </div>
+  );
+}
+
+// ─── Main App ─────────────────────────────────────────────────────────────────
+
+function WardrobeApp() {
+  const [items,          setItems]         = useState([]);
+  const [outfits,        setOutfits]       = useState([]);
+  const [outfitCats,     setOutfitCats]    = useState(DEFAULT_OUTFIT_CATS);
+  const [customFields,   setCustomFields]  = useState([]);
+  const [loading,        setLoading]       = useState(true);
+  const [tab,            setTab]           = useState("library");
+  const [selected,       setSelected]      = useState(null);
+  const [selOutfit,      setSelOutfit]     = useState(null);
+  const [showItemModal,  setShowItemModal] = useState(false);
+  const [editItem,       setEditItem]      = useState(null);
+  const [showOutfitModal,setShowOutfitModal] = useState(false);
+  const [editOutfit,     setEditOutfit]    = useState(null);
+  const [catFilter,      setCatFilter]     = useState("All");
+  const [q,              setQ]             = useState("");
+  const [folderName,     setFolderName]   = useState(null);  // FSA folder name
+
+  // ── Init ────────────────────────────────────────────────────────────────────
+  useEffect(() => { init(); }, []);
+
+  async function init() {
+    // Load clothing items
+    const rawMeta = await sGet("wdrb-meta");
+    if (rawMeta) {
+      const meta = JSON.parse(rawMeta);
+      const full = await Promise.all(meta.map(async item => {
+        const img = await sGet(`wdrb-img-${item.id}`);
+        return { ...item, image:img };
+      }));
+      setItems(full);
+    }
+    // Load outfits
+    const rawOutfits = await sGet("wdrb-outfits");
+    if (rawOutfits) setOutfits(JSON.parse(rawOutfits));
+    // Load outfit categories
+    const rawCats = await sGet("wdrb-outfit-cats");
+    if (rawCats) setOutfitCats(JSON.parse(rawCats));
+    // Load custom field definitions
+    const rawCF = await sGet("wdrb-custom-fields");
+    if (rawCF) setCustomFields(JSON.parse(rawCF));
+
+    // Check for a previously selected image folder (no permission prompt)
+    if (_FSA.available()) {
+      const name = await _FSA.savedName();
+      if (name) setFolderName(name);
+    }
+
+    setLoading(false);
+  }
+
+  async function pickFolder() {
+    const name = await _FSA.pickDir();
+    if (name) setFolderName(name);
+  }
+
+  // ── Persist clothing items ───────────────────────────────────────────────────
+  async function persistItems(newItems) {
+    const meta = newItems.map(({ image, ...rest }) => rest);
+    await sSet("wdrb-meta", JSON.stringify(meta));
+    setItems(newItems);
+  }
+
+  // ── Persist outfits ──────────────────────────────────────────────────────────
+  async function persistOutfits(newOutfits) {
+    await sSet("wdrb-outfits", JSON.stringify(newOutfits));
+    setOutfits(newOutfits);
+  }
+
+  // ── Persist outfit categories ────────────────────────────────────────────────
+  async function persistOutfitCats(newCats) {
+    await sSet("wdrb-outfit-cats", JSON.stringify(newCats));
+    setOutfitCats(newCats);
+  }
+
+  // ── Persist custom field definitions ─────────────────────────────────────────
+  async function persistCustomFields(newFields) {
+    await sSet("wdrb-custom-fields", JSON.stringify(newFields));
+    setCustomFields(newFields);
+  }
+
+  async function handleSaveCustomFields(newFields) {
+    // If a field was deleted, strip its values from all items
+    const keepIds = new Set(newFields.map(f => f.id));
+    const newItems = items.map(item => {
+      if (!item.customValues) return item;
+      const cleaned = {};
+      Object.keys(item.customValues).forEach(k => { if (keepIds.has(k)) cleaned[k] = item.customValues[k]; });
+      return { ...item, customValues: cleaned };
+    });
+    await persistCustomFields(newFields);
+    await persistItems(newItems);
+  }
+
+  // ── Recalculate outfitCount on clothing items ────────────────────────────────
+  function recalcOutfitCounts(newItems, newOutfits) {
+    const counts = {};
+    newOutfits.forEach(o => o.itemIds.forEach(id => { counts[id] = (counts[id]||0) + 1; }));
+    return newItems.map(i => ({ ...i, outfitCount: counts[i.id] || 0 }));
+  }
+
+  // ── Clothing CRUD ────────────────────────────────────────────────────────────
+  async function handleSaveItem(form) {
+    const isEdit = !!editItem;
+    const id     = isEdit ? editItem.id : `item-${Date.now()}`;
+    const item   = { ...form, id, timesWorn: isEdit ? editItem.timesWorn : 0, outfitCount: isEdit ? editItem.outfitCount : 0 };
+    if (item.image?.startsWith("data:")) await sSet(`wdrb-img-${id}`, item.image);
+    const newItems = isEdit ? items.map(i => i.id===id ? item : i) : [...items, item];
+    await persistItems(newItems);
+    if (isEdit && selected?.id===id) setSelected(item);
+    setShowItemModal(false);
+    setEditItem(null);
+  }
+
+  async function handleDeleteItem(id) {
+    await sDel(`wdrb-img-${id}`);
+    const newItems = items.filter(i => i.id!==id);
+    // Remove from any outfits too
+    const newOutfits = outfits.map(o => ({ ...o, itemIds: o.itemIds.filter(x => x!==id) }));
+    await persistItems(recalcOutfitCounts(newItems, newOutfits));
+    await persistOutfits(newOutfits);
+    setSelected(null);
+  }
+
+  async function handleWorn(item) {
+    const updated = { ...item, timesWorn:(item.timesWorn||0)+1 };
+    const newItems = items.map(i => i.id===updated.id ? updated : i);
+    await persistItems(newItems);
+    setSelected(updated);
+  }
+
+  // ── Outfit CRUD ──────────────────────────────────────────────────────────────
+  async function handleSaveOutfit(form) {
+    const isEdit = !!editOutfit;
+    const id     = isEdit ? editOutfit.id : `outfit-${Date.now()}`;
+    const outfit = { ...form, id };
+    const newOutfits = isEdit ? outfits.map(o => o.id===id ? outfit : o) : [...outfits, outfit];
+    await persistOutfits(newOutfits);
+    // Update outfit counts on clothing items
+    await persistItems(recalcOutfitCounts(items, newOutfits));
+    if (isEdit && selOutfit?.id===id) setSelOutfit(outfit);
+    setShowOutfitModal(false);
+    setEditOutfit(null);
+  }
+
+  async function handleDeleteOutfit(id) {
+    const newOutfits = outfits.filter(o => o.id!==id);
+    await persistOutfits(newOutfits);
+    await persistItems(recalcOutfitCounts(items, newOutfits));
+    setSelOutfit(null);
+  }
+
+  async function handleCatsChange(newCats) {
+    // Outfits whose category was deleted become uncategorised
+    const validIds = new Set(newCats.map(c => c.id));
+    const newOutfits = outfits.map(o =>
+      o.categoryId && !validIds.has(o.categoryId) ? { ...o, categoryId:"" } : o
+    );
+    await persistOutfitCats(newCats);
+    await persistOutfits(newOutfits);
+  }
+
+  // ── Derived ─────────────────────────────────────────────────────────────────
+  const usedCats = ["All", ...CATEGORIES.filter(c => items.some(i => i.category===c))];
+  const filtered = items.filter(item => {
+    const cOk = catFilter==="All" || item.category===catFilter;
+    const sq   = q.toLowerCase();
+    const sOk  = !sq || item.name?.toLowerCase().includes(sq) || item.brand?.toLowerCase().includes(sq);
+    return cOk && sOk;
+  });
+
+
+  // ── Outfit detail view ───────────────────────────────────────────────────────
+  if (selOutfit) {
+    return (
+      <>
+        <OutfitDetailView
+          outfit={selOutfit} clothingItems={items} outfitCats={outfitCats}
+          onBack={() => setSelOutfit(null)}
+          onEdit={o => { setEditOutfit(o); setShowOutfitModal(true); }}
+          onDelete={handleDeleteOutfit}
+        />
+        {showOutfitModal && (
+          <OutfitModal outfit={editOutfit} outfitCats={outfitCats} clothingItems={items}
+            onSave={handleSaveOutfit} onClose={() => { setShowOutfitModal(false); setEditOutfit(null); }} />
+        )}
+      </>
+    );
+  }
+
+  // ── Clothing detail view ─────────────────────────────────────────────────────
+  if (selected) {
+    return (
+      <>
+        <DetailView
+          item={selected} onBack={() => setSelected(null)}
+          customFields={customFields}
+          onEdit={item => { setEditItem(item); setShowItemModal(true); }}
+          onDelete={handleDeleteItem} onWorn={handleWorn}
+        />
+        {showItemModal && (
+          <ItemModal item={editItem} customFields={customFields}
+            onSaveCustomFields={handleSaveCustomFields}
+            onSave={handleSaveItem}
+            onClose={() => { setShowItemModal(false); setEditItem(null); }} />
+        )}
+      </>
+    );
+  }
+
+  // ── Main shell ───────────────────────────────────────────────────────────────
+  return (
+    <>
+      <div style={{ minHeight:"100vh", background:C.bg, fontFamily:"'Jost',sans-serif", color:C.text }}>
+
+        {/* Header */}
+        <header style={{
+          background:C.surface, borderBottom:`1px solid ${C.border}`,
+          padding:"0 24px", position:"sticky", top:0, zIndex:50,
+        }}>
+          <div style={{ maxWidth:920, margin:"0 auto", display:"flex",
+            alignItems:"center", justifyContent:"space-between", height:58 }}>
+            <h1 style={{ fontFamily:"'Cormorant Garamond',serif", fontSize:20, fontWeight:600, letterSpacing:"0.18em" }}>WARDROBE</h1>
+            {_FSA.available() && (
+              <button onClick={pickFolder}
+                title={folderName ? `Images saved to: ${folderName}` : "Pick a folder to save photos as real files"}
+                style={{
+                  display:"flex", alignItems:"center", gap:5,
+                  padding:"5px 10px", borderRadius:6, cursor:"pointer",
+                  border:`1px solid ${folderName ? "#4A7C59" : C.border}`,
+                  background: folderName ? "#EDF5EF" : "transparent",
+                  color: folderName ? "#4A7C59" : C.muted,
+                  fontSize:11, fontWeight:500, flexShrink:0,
+                  maxWidth:160, overflow:"hidden",
+                }}>
+                <span>📁</span>
+                <span style={{ overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }}>
+                  {folderName || "Set image folder"}
+                </span>
+              </button>
+            )}
+            <nav style={{ display:"flex", gap:2 }}>
+              {[["library","Library"],["outfits","Outfits"],["insights","Overview"]].map(([id,label]) => (
+                <button key={id} onClick={() => setTab(id)} style={{
+                  padding:"6px 14px", border:"none", borderRadius:6, cursor:"pointer",
+                  background: tab===id ? C.accentLight : "transparent",
+                  color: tab===id ? C.accent : C.muted,
+                  fontSize:13, fontWeight: tab===id ? 500 : 400,
+                  transition:"all 0.15s",
+                }}>{label}</button>
+              ))}
+            </nav>
+          </div>
+        </header>
+
+        <main style={{ maxWidth:920, margin:"0 auto", padding:"24px 20px 100px" }}>
+
+          {/* ── Library tab ── */}
+          {tab==="library" && (<>
+            <input value={q} onChange={e => setQ(e.target.value)}
+              placeholder="Search by name or brand…"
+              style={{ ...inp, marginBottom:12, borderRadius:8 }} />
+            <div style={{ display:"flex", gap:6, flexWrap:"wrap", marginBottom:20 }}>
+              {usedCats.map(c => (
+                <button key={c} onClick={() => setCatFilter(c)} style={{
+                  padding:"5px 13px", borderRadius:20, cursor:"pointer",
+                  border:`1px solid ${catFilter===c ? C.accent : C.border}`,
+                  background: catFilter===c ? C.accentLight : "transparent",
+                  color: catFilter===c ? C.accent : C.muted,
+                  fontSize:12, fontWeight: catFilter===c ? 500 : 400,
+                  transition:"all 0.15s",
+                }}>{c}</button>
+              ))}
+            </div>
+            <div style={{ fontSize:11, color:C.muted, marginBottom:16 }}>
+              {loading ? "Loading…" : `${filtered.length} item${filtered.length!==1?"s":""}`}
+            </div>
+            {!loading && filtered.length===0 ? (
+              <div style={{ textAlign:"center", padding:"70px 20px" }}>
+                <div style={{ fontSize:52, opacity:0.4, marginBottom:16 }}>👗</div>
+                <div style={{ fontFamily:"'Cormorant Garamond',serif", fontSize:26, marginBottom:8 }}>
+                  {items.length===0 ? "Your wardrobe awaits" : "Nothing found"}
+                </div>
+                <div style={{ fontSize:14, color:C.muted }}>
+                  {items.length===0 ? "Tap + to add your first item." : "Try a different search or filter."}
+                </div>
+              </div>
+            ) : (
+              <div style={{ display:"grid", gridTemplateColumns:"repeat(auto-fill,minmax(168px,1fr))", gap:14 }}>
+                {filtered.map(item => (
+                  <ClothingCard key={item.id} item={item} onClick={() => setSelected(item)} />
+                ))}
+              </div>
+            )}
+          </>)}
+
+          {/* ── Outfits tab ── */}
+          {tab==="outfits" && (
+            <OutfitsTab
+              outfits={outfits} outfitCats={outfitCats} clothingItems={items}
+              onNewOutfit={() => { setEditOutfit(null); setShowOutfitModal(true); }}
+              onSelectOutfit={setSelOutfit}
+              onCatsChange={handleCatsChange}
+            />
+          )}
+
+          {/* ── Overview tab ── */}
+          {tab==="insights" && (
+            <OverviewTab items={items} outfits={outfits} customFields={customFields}
+              onSaveCustomFields={handleSaveCustomFields} />
+          )}
+        </main>
+
+        {/* FAB */}
+        {tab==="library" && (
+          <button
+            onClick={() => { setEditItem(null); setShowItemModal(true); }}
+            onMouseEnter={e => e.currentTarget.style.transform="scale(1.08)"}
+            onMouseLeave={e => e.currentTarget.style.transform=""}
+            style={{
+              position:"fixed", bottom:28, right:28,
+              width:54, height:54, borderRadius:"50%",
+              background:C.text, color:"#fff", border:"none",
+              fontSize:26, cursor:"pointer",
+              boxShadow:"0 4px 20px rgba(0,0,0,0.22)",
+              display:"flex", alignItems:"center", justifyContent:"center",
+              transition:"transform 0.15s",
+            }}>+</button>
+        )}
+        {tab==="outfits" && (
+          <button
+            onClick={() => { setEditOutfit(null); setShowOutfitModal(true); }}
+            onMouseEnter={e => e.currentTarget.style.transform="scale(1.08)"}
+            onMouseLeave={e => e.currentTarget.style.transform=""}
+            style={{
+              position:"fixed", bottom:28, right:28,
+              width:54, height:54, borderRadius:"50%",
+              background:C.accent, color:"#fff", border:"none",
+              fontSize:26, cursor:"pointer",
+              boxShadow:"0 4px 20px rgba(181,71,42,0.35)",
+              display:"flex", alignItems:"center", justifyContent:"center",
+              transition:"transform 0.15s",
+            }}>+</button>
+        )}
+      </div>
+
+      {showItemModal && (
+        <ItemModal item={editItem} customFields={customFields}
+          onSaveCustomFields={handleSaveCustomFields}
+          onSave={handleSaveItem}
+          onClose={() => { setShowItemModal(false); setEditItem(null); }} />
+      )}
+      {showOutfitModal && (
+        <OutfitModal outfit={editOutfit} outfitCats={outfitCats} clothingItems={items}
+          onSave={handleSaveOutfit}
+          onClose={() => { setShowOutfitModal(false); setEditOutfit(null); }} />
+      )}
+    </>
+  );
+}
+
+
+    ReactDOM.createRoot(document.getElementById('root')).render(
+      React.createElement(WardrobeApp)
+    );
+  </script>
+</body>
+</html>
